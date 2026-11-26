@@ -156,11 +156,12 @@ pub async fn post_provider_login(
     PowEntity::check_prevent_reuse(challenge.to_string()).await?;
 
     let (cookie, xsrf_token, location) =
-        rauthy_service::oidc::auth_providers::login_start::login_start(payload).await?;
+        rauthy_service::oidc::auth_providers::login_start::login_start(payload, None).await?;
 
     Ok(HttpResponse::Accepted()
         .insert_header((LOCATION, location))
         .cookie(cookie)
+        .cookie(AuthProviderLinkCookie::deletion_cookie())
         .body(xsrf_token))
 }
 
@@ -568,7 +569,11 @@ pub async fn post_provider_link(
 
     // directly redirect to the provider login page
     let (login_cookie, xsrf_token, location) =
-        rauthy_service::oidc::auth_providers::login_start::login_start(payload).await?;
+        rauthy_service::oidc::auth_providers::login_start::login_start(
+            payload,
+            Some(&link_cookie.provider_id),
+        )
+        .await?;
 
     Ok(HttpResponse::Accepted()
         .insert_header((LOCATION, location))

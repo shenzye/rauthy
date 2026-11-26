@@ -60,6 +60,7 @@ pub static COOKIE_MFA: &str = "RauthyMfa";
 pub static COOKIE_LOCALE: &str = "locale";
 pub static COOKIE_UPSTREAM_CALLBACK: &str = "UpstreamAuthCallback";
 pub static PROVIDER_ATPROTO: &str = "atproto";
+pub const PROVIDER_TELEGRAM: &str = "https://oauth.telegram.org";
 pub static PROVIDER_LINK_COOKIE: &str = "rauthy-provider-link";
 pub static PWD_RESET_COOKIE: &str = "rauthy-pwd-reset";
 pub static APP_ID_HEADER: &str = "mfa-app-id";

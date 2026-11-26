@@ -1,6 +1,7 @@
 use chrono::Utc;
 use cryptr::utils::secure_random_alnum;
 use rauthy_api_types::oidc::Audience;
+use rauthy_common::constants::PROVIDER_TELEGRAM;
 use rauthy_common::utils::{base64_url_no_pad_decode, base64_url_no_pad_decode_buf};
 use rauthy_data::entity::auth_providers::AuthProvider;
 use rauthy_data::entity::jwk::{JWKSPublicKey, JwkKeyPair, JwkKeyPairAlg};
@@ -222,6 +223,13 @@ impl LogoutToken<'_> {
         token_lifetime: i64,
         allow_clock_skew: i64,
     ) -> Result<(String, JwkKeyPairAlg), ErrorResponse> {
+        if self.iss == PROVIDER_TELEGRAM {
+            return Err(ErrorResponse::new(
+                ErrorResponseType::Forbidden,
+                "Backchannel logout is disabled for Telegram",
+            ));
+        }
+
         let alg = JwkKeyPairAlg::from_str(
             header
                 .get("alg")
@@ -312,6 +320,20 @@ impl LogoutToken<'_> {
 mod tests {
     use super::*;
     use rauthy_common::utils::base64_decode;
+
+    #[test]
+    fn telegram_is_rejected_as_backchannel_logout_issuer() {
+        let token = LogoutToken::new(
+            PROVIDER_TELEGRAM,
+            "test-client",
+            Some("test-user"),
+            None,
+            120,
+        );
+        let header = serde_json::json!({ "alg": "RS256", "kid": "test-key" });
+        let err = token.validate_claims_with(header, 120, 5).unwrap_err();
+        assert_eq!(err.error, ErrorResponseType::Forbidden);
+    }
 
     #[test]
     fn test_logout_token_validation() {

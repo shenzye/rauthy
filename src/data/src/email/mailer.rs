@@ -54,6 +54,15 @@ pub struct EMail {
     pub html: Option<String>,
 }
 
+impl EMail {
+    fn smtp_recipient(&self) -> Result<message::Mailbox, lettre::address::AddressError> {
+        let name = self.recipient_name.trim();
+        // Lettre requires a single-line display name when formatting the To header.
+        let name = (!name.is_empty()).then(|| name.replace(['\r', '\n'], " "));
+        Ok(message::Mailbox::new(name, self.address.parse()?))
+    }
+}
+
 #[derive(Debug, PartialEq, Deserialize)]
 pub enum SmtpConnMode {
     Default,
@@ -119,37 +128,27 @@ async fn sender_default_smtp(smtp_url: &str, mut rx: mpsc::Receiver<(EMail, EMai
         if let Some((req, callback)) = rx.recv().await {
             debug!("New E-Mail for address: {:?}", req.address);
 
-            let to = format!("{} <{}>", req.recipient_name, req.address);
-
-            let email = if req.html.is_some() && req.text.is_some() {
-                #[allow(clippy::unnecessary_unwrap)]
-                lettre::Message::builder()
-                    .from(from.clone())
-                    .to(to.parse().unwrap())
-                    .subject(req.subject)
-                    .multipart(MultiPart::alternative_plain_html(
-                        req.text.unwrap(),
-                        req.html.unwrap(),
-                    ))
-            } else if let Some(html) = req.html {
-                lettre::Message::builder()
-                    .from(from.clone())
-                    .to(to.parse().unwrap())
-                    .subject(req.subject)
-                    .singlepart(SinglePart::html(html))
-            } else if let Some(text) = req.text {
-                lettre::Message::builder()
-                    .from(from.clone())
-                    .to(to.parse().unwrap())
-                    .subject(req.subject)
-                    .singlepart(SinglePart::plain(text))
-            } else {
-                warn!("Sending E-Mail with empty body!");
-                lettre::Message::builder()
-                    .from(from.clone())
-                    .to(to.parse().unwrap())
-                    .subject(req.subject)
-                    .singlepart(SinglePart::plain(String::default()))
+            let to = match req.smtp_recipient() {
+                Ok(to) => to,
+                Err(err) => {
+                    error!(?err, "Invalid SMTP recipient address '{}'", req.address);
+                    continue;
+                }
+            };
+            let builder = lettre::Message::builder()
+                .from(from.clone())
+                .to(to)
+                .subject(req.subject);
+            let email = match (req.text, req.html) {
+                (Some(text), Some(html)) => {
+                    builder.multipart(MultiPart::alternative_plain_html(text, html))
+                }
+                (Some(text), None) => builder.singlepart(SinglePart::plain(text)),
+                (None, Some(html)) => builder.singlepart(SinglePart::html(html)),
+                (None, None) => {
+                    warn!("Sending E-Mail with empty body!");
+                    builder.singlepart(SinglePart::plain(String::default()))
+                }
             };
 
             match email {
@@ -377,5 +376,28 @@ async fn conn_test_smtp_insecure(
                 "Could not connect to localhost SMTP relay",
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smtp_recipient_keeps_display_name_separate_from_address() {
+        let mut email = EMail {
+            typ: EmailType::Notification,
+            recipient_name: "Lee,\nAlex".into(),
+            address: "alex@example.org".into(),
+            subject: String::new(),
+            text: None,
+            html: None,
+        };
+        let recipient = email.smtp_recipient().unwrap();
+        assert_eq!(recipient.name.as_deref(), Some("Lee, Alex"));
+        assert_eq!(recipient.email.to_string(), email.address);
+
+        email.address.clear();
+        assert!(email.smtp_recipient().is_err());
     }
 }

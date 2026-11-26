@@ -394,14 +394,11 @@ impl JWKSPublicKey {
         Ok(slf)
     }
 
-    /// Tries to fetch a JWKS from a remote location, parses the whole content and caches it by
-    /// `kid`. If the given `kid` exists in the remote JWKS, it will be returned.
-    /// This function implements a way of caching that makes a DoS impossible, because it will
-    /// cache fetch / deserialization errors as well without making endless requests to invalid URLs.
-    /// A JWK will be cached for 1 hour.
+    /// Caches keys for one hour and fetch errors for 30 seconds by JWKS URL and key ID.
     pub async fn fetch_remote(jwks_uri: &str, kid: String) -> Result<Self, ErrorResponse> {
+        let cache_key = format!("{jwks_uri} {kid}");
         if let Some(res) = DB::hql()
-            .get::<_, _, Result<Self, ErrorResponse>>(Cache::JwksRemote, kid.clone())
+            .get::<_, _, Result<Self, ErrorResponse>>(Cache::JwksRemote, &cache_key)
             .await?
         {
             return res;
@@ -415,18 +412,25 @@ impl JWKSPublicKey {
         {
             Ok(res) => {
                 if res.status().is_success() {
-                    match res.json::<JWKS>().await {
+                    // An unrelated key may use an algorithm Rauthy does not support.
+                    #[derive(Deserialize)]
+                    struct RemoteKeys {
+                        keys: Vec<serde_json::Value>,
+                    }
+
+                    match res.json::<RemoteKeys>().await {
                         Ok(jwks) => {
                             if let Some(key) = jwks
                                 .keys
                                 .into_iter()
-                                .find(|k| k.kid.as_deref() == Some(kid.as_str()))
+                                .find(|k| k["kid"].as_str() == Some(kid.as_str()))
                             {
-                                if let Err(err) = key.validate_self() {
-                                    Err(err)
-                                } else {
-                                    Ok(key)
-                                }
+                                serde_json::from_value::<Self>(key)
+                                    .map_err(ErrorResponse::from)
+                                    .and_then(|key| {
+                                        key.validate_self()?;
+                                        Ok(key)
+                                    })
                             } else {
                                 Err(ErrorResponse::new(
                                     ErrorResponseType::NotFound,
@@ -458,8 +462,9 @@ impl JWKSPublicKey {
             }
         };
 
+        let ttl = if res.is_ok() { 3600 } else { 30 };
         DB::hql()
-            .put(Cache::JwksRemote, kid, &res, Some(3600))
+            .put(Cache::JwksRemote, cache_key, &res, Some(ttl))
             .await?;
 
         res

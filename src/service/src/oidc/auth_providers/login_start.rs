@@ -15,11 +15,25 @@ use rauthy_error::{ErrorResponse, ErrorResponseType};
 use std::fmt::Write;
 use tracing::error;
 
-/// returns (encrypted cookie, xsrf token, location header, optional allowed origins)
 pub async fn login_start<'a>(
     payload: ProviderLoginRequest,
+    link_provider_id: Option<&str>,
 ) -> Result<(Cookie<'a>, String, HeaderValue), ErrorResponse> {
-    let provider = AuthProvider::find(&payload.provider_id).await?;
+    let provider = AuthProvider::find_enabled(&payload.provider_id).await?;
+    if let Some(id) = link_provider_id {
+        if id != provider.id {
+            return Err(ErrorResponse::new(
+                ErrorResponseType::BadRequest,
+                "Provider ID mismatch",
+            ));
+        }
+        if !provider.supports_linking() {
+            return Err(ErrorResponse::new(
+                ErrorResponseType::BadRequest,
+                "This provider does not support account linking",
+            ));
+        }
+    }
 
     if !RauthyConfig::get().vars.atproto.enable && provider.issuer == PROVIDER_ATPROTO {
         return Err(ErrorResponse::new(

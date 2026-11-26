@@ -20,7 +20,7 @@ use rauthy_api_types::auth_providers::{ProviderLookupRequest, ProviderRequest};
 use rauthy_api_types::users::UserValuesRequest;
 use rauthy_common::constants::{
     APPLICATION_JSON, CACHE_TTL_APP, CACHE_TTL_AUTH_PROVIDER_CALLBACK, IDX_AUTH_PROVIDER,
-    IDX_AUTH_PROVIDER_TEMPLATE, PROVIDER_ATPROTO, PROVIDER_LINK_COOKIE,
+    IDX_AUTH_PROVIDER_TEMPLATE, PROVIDER_ATPROTO, PROVIDER_LINK_COOKIE, PROVIDER_TELEGRAM,
 };
 use rauthy_common::utils::{
     base64_decode, base64_encode, base64_url_no_pad_decode, deserialize, new_store_id, serialize,
@@ -113,6 +113,7 @@ pub struct WellKnownLookup {
     pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    #[serde(default)]
     pub userinfo_endpoint: String,
     pub jwks_uri: String,
     pub scopes_supported: Vec<String>,
@@ -263,24 +264,24 @@ VALUES
         Ok(slf)
     }
 
-    pub async fn find(id: &str) -> Result<Self, ErrorResponse> {
-        let client = DB::hql();
-        if let Some(slf) = client.get(Cache::App, Self::cache_idx(id)).await? {
-            return Ok(slf);
-        }
-
+    pub async fn find_enabled(id: &str) -> Result<Self, ErrorResponse> {
         let sql = "SELECT * FROM auth_providers WHERE id = $1";
-        let slf = if is_hiqlite() {
-            client.query_map_one(sql, params!(id)).await?
+        let provider: Self = if is_hiqlite() {
+            DB::hql().query_map_one(sql, params!(id)).await?
         } else {
             DB::pg_query_one(sql, &[&id]).await?
         };
+        if !provider.enabled {
+            return Err(ErrorResponse::new(
+                ErrorResponseType::Forbidden,
+                "Auth provider is disabled",
+            ));
+        }
+        Ok(provider)
+    }
 
-        client
-            .put(Cache::App, Self::cache_idx(id), &slf, CACHE_TTL_APP)
-            .await?;
-
-        Ok(slf)
+    pub fn supports_linking(&self) -> bool {
+        self.issuer != PROVIDER_TELEGRAM
     }
 
     /// Tries to find an Auth Provider by the given `iss`. This function does not use any caching.
@@ -434,6 +435,7 @@ WHERE id = $21"#;
 }
 
 impl AuthProvider {
+    // Older nodes read the per-provider cache entries during rolling upgrades.
     #[inline(always)]
     pub fn cache_idx(id: &str) -> String {
         format!("{IDX_AUTH_PROVIDER}_{id}")
@@ -449,6 +451,24 @@ impl AuthProvider {
     }
 
     fn try_from_id_req(id: String, req: ProviderRequest) -> Result<Self, ErrorResponse> {
+        let is_telegram = req.issuer == PROVIDER_TELEGRAM;
+        if is_telegram
+            && (req.authorization_endpoint != auth_provider_cust_impls::TELEGRAM_AUTH_URL
+                || req.token_endpoint != auth_provider_cust_impls::TELEGRAM_TOKEN_URL
+                || !req.use_pkce
+                || !req.client_secret_basic
+                || req.client_secret_post
+                || !req.client_id.bytes().all(|byte| byte.is_ascii_digit())
+                || req.client_secret.as_deref().is_none_or(str::is_empty)
+                || req.auto_link
+                || !req.scope.split_whitespace().any(|scope| scope == "openid")
+                || !req.scope.split_whitespace().any(|scope| scope == "profile"))
+        {
+            return Err(ErrorResponse::new(
+                ErrorResponseType::BadRequest,
+                "Telegram requires its official endpoints, a numeric Client ID and Secret, PKCE, Basic authentication, openid and profile, and disabled auto-link",
+            ));
+        }
         let scope = Self::cleanup_scope(&req.scope);
         let secret = Self::secret_encrypted(&req.client_secret)?;
 
@@ -461,7 +481,7 @@ impl AuthProvider {
             authorization_endpoint: req.authorization_endpoint,
             token_endpoint: req.token_endpoint,
             userinfo_endpoint: req.userinfo_endpoint,
-            jwks_endpoint: req.jwks_endpoint,
+            jwks_endpoint: if is_telegram { None } else { req.jwks_endpoint },
 
             client_id: req.client_id,
             secret,
@@ -536,6 +556,12 @@ impl AuthProvider {
                 format!("The provider does not support the mandatory openid-configuration: {err}"),
             )
         })?;
+        if well_known.userinfo_endpoint.is_empty() && well_known.issuer != PROVIDER_TELEGRAM {
+            return Err(ErrorResponse::new(
+                ErrorResponseType::BadRequest,
+                "The provider discovery document must include a UserInfo endpoint",
+            ));
+        }
 
         let scopes_supported = well_known
             .scopes_supported
@@ -718,6 +744,18 @@ impl AuthProviderCallback {
         link_cookie: &Option<AuthProviderLinkCookie>,
         payload: &ProviderCallbackRequest,
     ) -> Result<(User, ProviderMfaLogin, NewFederatedUserCreated), ErrorResponse> {
+        let is_telegram = provider.issuer == PROVIDER_TELEGRAM;
+        if link_cookie.is_some() && !provider.supports_linking() {
+            return Err(ErrorResponse::new(
+                ErrorResponseType::BadRequest,
+                "Telegram does not provide an email address for account linking",
+            ));
+        }
+        let token_endpoint = if is_telegram {
+            auth_provider_cust_impls::TELEGRAM_TOKEN_URL
+        } else {
+            &provider.token_endpoint
+        };
         let mut payload = OidcCodeRequestParams {
             // a client MAY add the `client_id`, but it MUST add it when it's public
             client_id: &provider.client_id,
@@ -733,7 +771,7 @@ impl AuthProviderCallback {
 
         let res = {
             let mut builder = http_client()
-                .post(&provider.token_endpoint)
+                .post(token_endpoint)
                 .header(ACCEPT, APPLICATION_JSON);
 
             if provider.client_secret_basic {
@@ -787,6 +825,19 @@ impl AuthProviderCallback {
             );
             error!("{msg}");
             return Err(ErrorResponse::new(ErrorResponseType::Internal, msg));
+        }
+
+        if is_telegram {
+            let id_token = ts.id_token.ok_or_else(|| {
+                ErrorResponse::new(ErrorResponseType::Unauthorized, "Missing Telegram ID token")
+            })?;
+            let bytes = auth_provider_cust_impls::verify_telegram_token(&id_token).await?;
+            auth_provider_cust_impls::validate_telegram_claims(&bytes, &provider.client_id)?;
+            let mut claims = AuthProviderIdClaims::try_from(bytes.as_slice())?;
+            if claims.given_name().trim().is_empty() {
+                claims.given_name = Some("Telegram".into());
+            }
+            return claims.validate_update_user(provider, link_cookie).await;
         }
 
         if let Some(id_token) = ts.id_token {
@@ -928,6 +979,7 @@ pub struct AuthProviderTemplate {
     pub id: String,
     pub name: String,
     pub updated: i64,
+    pub supports_linking: bool,
 }
 
 impl AuthProviderTemplate {
@@ -951,6 +1003,7 @@ impl AuthProviderTemplate {
                 .unwrap_or(0);
 
             slf.push(Self {
+                supports_linking: provider.supports_linking(),
                 id: provider.id,
                 name: provider.name,
                 updated,
@@ -1003,17 +1056,11 @@ pub enum NewFederatedUserCreated {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct AuthProviderIdClaims<'a> {
-    // pub iss: &'a str,
     // json values because some providers provide String, some int
     pub sub: Option<serde_json::Value>,
     pub id: Option<serde_json::Value>,
     pub uid: Option<serde_json::Value>,
 
-    // aud / azp is not being validated, because it works with OIDC only anyway
-    // aud: Option<&'a str>,
-    // azp: Option<&'a str>,
-    // even though `email` is mandatory for Rauthy, we set it to optional for
-    // the deserialization to have more control over the error message being returned
     pub email: Option<Cow<'a, str>>,
     pub email_verified: Option<bool>,
 
@@ -1106,16 +1153,16 @@ impl AuthProviderIdClaims<'_> {
         provider: &AuthProvider,
         link_cookie: &Option<AuthProviderLinkCookie>,
     ) -> Result<(User, ProviderMfaLogin, NewFederatedUserCreated), ErrorResponse> {
-        if self.email.is_none() {
+        let is_telegram = provider.issuer == PROVIDER_TELEGRAM;
+        let email = if is_telegram {
+            None
+        } else if let Some(email) = &self.email {
+            Some(email.to_lowercase())
+        } else {
             let err = "No `email` in ID token claims. This is a mandatory claim";
             error!("{err}");
             return Err(ErrorResponse::new(ErrorResponseType::BadRequest, err));
-        }
-
-        // All local lookups and storage are lowercase-based (`User::find_by_email`,
-        // local registration), so normalize the upstream claim once here.
-        // Otherwise, mixed-case addresses could break email lookups or create duplicate accounts.
-        let email = self.email.as_ref().unwrap().to_lowercase();
+        };
 
         let claims_user_id_json = if let Some(sub) = &self.sub {
             sub
@@ -1157,7 +1204,9 @@ impl AuthProviderIdClaims<'_> {
             }
             Err(_) => {
                 debug!("did not find already existing user by federation lookup");
-                if let Ok(mut user) = User::find_by_email(email.clone()).await {
+                if let Some(email) = &email
+                    && let Ok(mut user) = User::find_by_email(email.clone()).await
+                {
                     if let Some(link) = link_cookie {
                         if link.provider_id != provider.id {
                             return Err(ErrorResponse::new(
@@ -1304,7 +1353,6 @@ impl AuthProviderIdClaims<'_> {
 
         let now = Utc::now().timestamp();
         let user = if let Some(mut user) = user_opt {
-            let mut old_email = None;
             let mut forbidden_error = None;
 
             // validate federation_uid
@@ -1325,15 +1373,13 @@ impl AuthProviderIdClaims<'_> {
                 user.last_failed_login = Some(now);
                 user.failed_login_attempts =
                     Some(user.failed_login_attempts.unwrap_or_default() + 1);
-                user.save(old_email).await?;
+                user.save(None).await?;
 
                 return Err(ErrorResponse::new(
                     ErrorResponseType::Forbidden,
                     err.to_string(),
                 ));
             }
-
-            old_email = self.apply_provider_email(&mut user, email);
 
             // check other existing values and possibly update them
             let given_name = self.given_name();
@@ -1345,43 +1391,44 @@ impl AuthProviderIdClaims<'_> {
                 user.family_name = family_name.map(String::from);
             }
 
-            // should this user be a rauthy admin?
-            let roles = user.roles_iter().collect::<Vec<_>>();
+            user.last_login = Some(now);
 
-            // We will only re-map the rauthy_admin role if the claim mapping is configured.
-            // Otherwise, we would remove an admin role from a user it has been manually added for,
-            // which would not be the expected outcome.
-            if let Some(should_be_admin) = should_be_rauthy_admin {
-                if should_be_admin {
-                    if !roles.contains(&"rauthy_admin") {
-                        let is_empty = roles.is_empty();
-                        drop(roles);
-                        if is_empty {
-                            user.roles.push_str("rauthy_admin");
+            if let Some(email) = email {
+                // Role mapping is opt-in so locally assigned admin roles survive login.
+                if let Some(should_be_admin) = should_be_rauthy_admin {
+                    let roles = user.roles_iter().collect::<Vec<_>>();
+                    if should_be_admin {
+                        if !roles.contains(&"rauthy_admin") {
+                            let is_empty = roles.is_empty();
+                            drop(roles);
+                            if is_empty {
+                                user.roles.push_str("rauthy_admin");
+                            } else {
+                                user.roles.push_str(",rauthy_admin");
+                            }
+                        }
+                    } else if roles.contains(&"rauthy_admin") {
+                        if roles.len() == 1 {
+                            user.roles = "".to_string();
                         } else {
-                            user.roles.push_str(",rauthy_admin");
+                            user.roles =
+                                roles.into_iter().filter(|r| r != &"rauthy_admin").join(",");
                         }
                     }
-                } else if roles.contains(&"rauthy_admin") {
-                    if roles.len() == 1 {
-                        user.roles = "".to_string();
-                    } else {
-                        user.roles = roles.into_iter().filter(|r| r != &"rauthy_admin").join(",");
-                    }
                 }
+                user.last_failed_login = None;
+                user.failed_login_attempts = None;
+
+                let old_email = self.apply_provider_email(&mut user, email);
+                user.save(old_email).await?;
+                user
+            } else {
+                user.update_federated_login(should_be_rauthy_admin).await?
             }
-
-            // update the user on our side
-            user.last_login = Some(now);
-            user.last_failed_login = None;
-            user.failed_login_attempts = None;
-
-            user.save(old_email).await?;
-            user
         } else {
             // Create a new federated user
-            let new_user = User {
-                email: email.clone(),
+            let mut new_user = User {
+                email: email.unwrap_or_default(),
                 given_name: self.given_name().to_string(),
                 family_name: self.family_name().map(String::from),
                 roles: should_be_rauthy_admin
@@ -1394,7 +1441,7 @@ impl AuthProviderIdClaims<'_> {
                     })
                     .unwrap_or_default(),
                 enabled: true,
-                email_verified: self.email_verified.unwrap_or(false),
+                email_verified: !is_telegram && self.email_verified.unwrap_or(false),
                 last_login: Some(now),
                 language: self
                     .locale
@@ -1405,6 +1452,9 @@ impl AuthProviderIdClaims<'_> {
                 federation_uid: Some(claims_user_id.to_string()),
                 ..Default::default()
             };
+            if is_telegram {
+                new_user.email = format!("tg-{}@telegram.invalid", hex::encode(&new_user.id));
+            }
             User::create_federated(new_user).await?
         };
 

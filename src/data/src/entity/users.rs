@@ -29,7 +29,7 @@ use argon2::PasswordHash;
 use chrono::Utc;
 use core::str::Split;
 use hiqlite::Params;
-use hiqlite::macros::params;
+use hiqlite::macros::{FromRow, params};
 use rauthy_api_types::PatchOp;
 use rauthy_api_types::generic::SearchParamsIdx;
 use rauthy_api_types::users::{
@@ -64,6 +64,26 @@ failed_login_attempts = $12, language = $13, webauthn_user_id = $14, user_expire
 auth_provider_id = $16, federation_uid = $17, picture_id = $18
 WHERE id = $19"#;
 
+// Apply the role mapping to the stored roles so concurrent local edits survive login.
+const SQL_UPDATE_FEDERATED_LOGIN: &str = r#"
+UPDATE users
+SET given_name = $1, family_name = $2,
+    roles = CASE
+        WHEN $3 AND replace(',' || roles || ',', ',rauthy_admin,', ',') = (',' || roles || ',')
+            THEN COALESCE(NULLIF(roles, '') || ',', '') || 'rauthy_admin'
+        WHEN NOT $3 THEN trim(replace(',' || roles || ',', ',rauthy_admin,', ','), ',')
+        ELSE roles
+    END,
+    last_login = $4, last_failed_login = NULL, failed_login_attempts = NULL
+WHERE id = $5 AND auth_provider_id = $6 AND federation_uid = $7
+RETURNING *"#;
+
+// Match the previous address so cache invalidation uses the email actually replaced.
+const SQL_CONFIRM_EMAIL: &str = r#"
+UPDATE users SET email = $1, email_verified = true
+WHERE id = $2 AND email = $3
+RETURNING *"#;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AccountType {
     // New -> neither password nor a passkey has been set yet
@@ -90,7 +110,7 @@ impl From<AccountType> for UserAccountTypeResponse {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, FromPgRow)]
+#[derive(Clone, Serialize, Deserialize, FromRow, FromPgRow)]
 pub struct User {
     pub id: String,
     pub email: String,
@@ -998,6 +1018,54 @@ LIMIT $2"#;
         Ok(())
     }
 
+    pub(super) async fn update_federated_login(
+        &self,
+        should_be_admin: Option<bool>,
+    ) -> Result<Self, ErrorResponse> {
+        let slf: Self = if is_hiqlite() {
+            DB::hql()
+                .execute_returning_map_one(
+                    SQL_UPDATE_FEDERATED_LOGIN,
+                    params!(
+                        &self.given_name,
+                        &self.family_name,
+                        should_be_admin,
+                        self.last_login,
+                        &self.id,
+                        &self.auth_provider_id,
+                        &self.federation_uid
+                    ),
+                )
+                .await?
+        } else {
+            DB::pg_query_one(
+                SQL_UPDATE_FEDERATED_LOGIN,
+                &[
+                    &self.given_name,
+                    &self.family_name,
+                    &should_be_admin,
+                    &self.last_login,
+                    &self.id,
+                    &self.auth_provider_id,
+                    &self.federation_uid,
+                ],
+            )
+            .await?
+        };
+
+        if !slf.enabled {
+            Session::invalidate_for_user(&slf.id).await?;
+            RefreshToken::invalidate_for_user(&slf.id).await?;
+        }
+        Self::invalidate_cache(&slf.id, &slf.email).await?;
+        if self.email != slf.email {
+            DB::hql()
+                .delete(Cache::User, format!("{IDX_USERS}_{}", self.email))
+                .await?;
+        }
+        Ok(slf)
+    }
+
     /// Caution: Uses regex / LIKE on the database -> very costly query
     pub async fn search(
         idx: &SearchParamsIdx,
@@ -1685,17 +1753,30 @@ impl User {
             MagicLinkUsage::EmailChange(email) => email,
         };
 
-        let mut user = Self::find(user_id).await?;
+        let old_email = Self::find(user_id.clone()).await?.email;
+        Self::is_email_free(new_email.clone()).await?;
 
-        // save data
-        let old_email = user.email;
-        user.email = new_email;
-        user.email_verified = true;
-        user.save(Some(old_email.clone())).await?;
+        let user: Self = if is_hiqlite() {
+            DB::hql()
+                .execute_returning_map_one(
+                    SQL_CONFIRM_EMAIL,
+                    params!(&new_email, &user_id, &old_email),
+                )
+                .await?
+        } else {
+            DB::pg_query_one(SQL_CONFIRM_EMAIL, &[&new_email, &user_id, &old_email]).await?
+        };
+        Self::invalidate_cache(&user.id, &old_email).await?;
+        DB::hql()
+            .delete(Cache::User, format!("{IDX_USERS}_{}", user.email))
+            .await?;
         ml.invalidate().await?;
 
         // finally, invalidate all existing sessions with the old email
         Session::invalidate_for_user(&user.id).await?;
+        if !user.enabled {
+            RefreshToken::invalidate_for_user(&user.id).await?;
+        }
 
         // send out confirmation E-Mails to both addresses
         send_email_confirm_change(&user, &user.email, &user.email, false).await;
@@ -2161,6 +2242,83 @@ mod tests {
     use crate::entity::sessions::{Session, SessionState};
     use pretty_assertions::assert_eq;
     use std::ops::Sub;
+
+    #[test]
+    fn federated_login_applies_role_mapping_to_current_roles() -> rusqlite::Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE users (
+                id TEXT, auth_provider_id TEXT, federation_uid TEXT, roles TEXT,
+                given_name TEXT, family_name TEXT, last_login INTEGER,
+                last_failed_login INTEGER, failed_login_attempts INTEGER,
+                email TEXT, email_verified INTEGER
+            );
+            INSERT INTO users (id, auth_provider_id, federation_uid, roles, email, email_verified)
+                VALUES ('user', 'provider', 'subject', 'editor,rauthy_Admin', 'user@example.test', 1);",
+        )?;
+
+        for (mapping, expected) in [
+            (None, "editor,rauthy_Admin"),
+            (Some(true), "editor,rauthy_Admin,rauthy_admin"),
+            (Some(true), "editor,rauthy_Admin,rauthy_admin"),
+            (Some(false), "editor,rauthy_Admin"),
+        ] {
+            let row = db.query_row(
+                SQL_UPDATE_FEDERATED_LOGIN,
+                rusqlite::params![
+                    "User",
+                    None::<String>,
+                    mapping,
+                    1,
+                    "user",
+                    "provider",
+                    "subject"
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>("roles")?,
+                        row.get::<_, String>("email")?,
+                        row.get::<_, bool>("email_verified")?,
+                    ))
+                },
+            )?;
+            assert_eq!(
+                row,
+                (expected.to_string(), "user@example.test".to_string(), true)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn email_confirmation_preserves_current_roles() -> rusqlite::Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT, email_verified INTEGER, roles TEXT);
+             INSERT INTO users VALUES ('user', 'old@example.test', 0, 'editor');",
+        )?;
+
+        let row = db.query_row(
+            SQL_CONFIRM_EMAIL,
+            ["new@example.test", "user", "old@example.test"],
+            |row| {
+                Ok((
+                    row.get::<_, String>("email")?,
+                    row.get::<_, bool>("email_verified")?,
+                    row.get::<_, String>("roles")?,
+                ))
+            },
+        )?;
+        assert_eq!(row, ("new@example.test".into(), true, "editor".into()));
+
+        let stale = db.query_row(
+            SQL_CONFIRM_EMAIL,
+            ["other@example.test", "user", "old@example.test"],
+            |_| Ok(()),
+        );
+        assert!(matches!(stale, Err(rusqlite::Error::QueryReturnedNoRows)));
+        Ok(())
+    }
 
     #[test]
     fn test_session_impl() {

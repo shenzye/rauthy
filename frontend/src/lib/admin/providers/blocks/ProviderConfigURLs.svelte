@@ -57,7 +57,7 @@
     autocomplete="off"
     label="Userinfo Endpoint"
     placeholder="Userinfo Endpoint"
-    required
+    required={issuer !== 'https://oauth.telegram.org'}
     pattern={PATTERN_URI}
     width={inputWidth}
     {disabled}

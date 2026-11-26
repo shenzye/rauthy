@@ -1,4 +1,5 @@
 use crate::cust_validation::validate_vec_scopes;
+use rauthy_common::constants::PROVIDER_TELEGRAM;
 use rauthy_common::regex::{
     RE_ALNUM, RE_ATPROTO_HANDLE, RE_CLIENT_ID, RE_CLIENT_NAME, RE_CODE_CHALLENGE, RE_RESOURCE,
     RE_SCOPE_SPACE, RE_URI,
@@ -7,6 +8,17 @@ use rauthy_derive::FromPgRow;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;
+use validator::ValidationError;
+
+fn validate_provider_userinfo(req: &ProviderRequest) -> Result<(), ValidationError> {
+    if RE_URI.is_match(&req.userinfo_endpoint)
+        || (req.issuer == PROVIDER_TELEGRAM && req.userinfo_endpoint.is_empty())
+    {
+        Ok(())
+    } else {
+        Err(ValidationError::new("userinfo_endpoint"))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
@@ -18,6 +30,7 @@ pub enum AuthProviderType {
 }
 
 #[derive(Deserialize, Validate, ToSchema)]
+#[validate(schema(function = "validate_provider_userinfo"))]
 pub struct ProviderRequest {
     /// Validation: `[\p{L}\p{M}\p{N}\p{Zs}()._-]{2,128}`
     #[validate(regex(
@@ -38,7 +51,6 @@ pub struct ProviderRequest {
     #[validate(regex(path = "*RE_URI", code = "[a-zA-Z0-9,.:/_\\-&?=~#!$'()*+%]"))]
     pub token_endpoint: String,
     /// Validation: `[a-zA-Z0-9,.:/_\\-&?=~#!$'()*+%]`
-    #[validate(regex(path = "*RE_URI", code = "[a-zA-Z0-9,.:/_\\-&?=~#!$'()*+%]"))]
     pub userinfo_endpoint: String,
     /// Validation: `[a-zA-Z0-9,.:/_\\-&?=~#!$'()*+%]`
     #[validate(regex(path = "*RE_URI", code = "[a-zA-Z0-9,.:/_\\-&?=~#!$'()*+%]"))]

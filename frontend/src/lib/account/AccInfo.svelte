@@ -42,6 +42,9 @@
     let unlinkErr = $state(false);
     let showModal = $state(false);
 
+    let linkableProviders = $derived(
+        providers.filter(provider => provider.supports_linking !== false),
+    );
     let isFederated = $derived(user.account_type?.startsWith('federated'));
     let accType = $derived(
         isFederated ? `${user.account_type}: ${authProvider?.name || ''}` : user.account_type,
@@ -192,7 +195,7 @@
                         </div>
                     {/if}
                 </div>
-            {:else if providers.length > 0}
+            {:else if linkableProviders.length > 0}
                 <Button level={2} onclick={() => (showModal = true)}>
                     {t.account.providerLink}
                 </Button>
@@ -201,7 +204,7 @@
                     <p>{t.account.providerLinkDesc}</p>
 
                     <div class="providers">
-                        {#each providers as provider (provider.id)}
+                        {#each linkableProviders as provider (provider.id)}
                             <ButtonAuthProvider
                                 ariaLabel={`${t.account.providerLink}: ${provider.name}`}
                                 {provider}
