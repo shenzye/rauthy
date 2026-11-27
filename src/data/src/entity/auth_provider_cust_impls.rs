@@ -46,17 +46,17 @@ pub(super) fn validate_telegram_claims(
     client_id: &str,
 ) -> Result<(), ErrorResponse> {
     #[derive(Deserialize)]
-    struct TelegramClaims<'a> {
-        iss: &'a str,
-        sub: &'a str,
+    struct TelegramClaims {
+        iss: String,
+        sub: String,
         aud: Value,
-        azp: Option<&'a str>,
+        azp: Option<String>,
         iat: i64,
         exp: i64,
         nbf: Option<i64>,
     }
 
-    let claims: TelegramClaims<'_> = serde_json::from_slice(payload)?;
+    let claims: TelegramClaims = serde_json::from_slice(payload)?;
     let valid_audience = match &claims.aud {
         Value::String(aud) => aud == client_id,
         Value::Array(aud) => aud.len() == 1 && aud[0].as_str() == Some(client_id),
@@ -157,6 +157,16 @@ pub async fn get_github_private_email(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_identity_accepts_escaped_json_strings() -> Result<(), ErrorResponse> {
+        let now = Utc::now().timestamp();
+        let exp = now + 60;
+        let claims = format!(
+            r#"{{"iss":"https:\/\/oauth.telegram.org","sub":"telegram\u002dsub","aud":"bot-id","azp":"bot\u002did","iat":{now},"exp":{exp}}}"#
+        );
+        validate_telegram_claims(claims.as_bytes(), "bot-id")
+    }
 
     #[test]
     fn telegram_identity_requires_valid_oidc_claims() -> Result<(), ErrorResponse> {
